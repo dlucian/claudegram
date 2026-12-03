@@ -16,6 +16,7 @@ The single MCP server (`server.ts`) extends the stock plugin with:
 - 📝 **Transcripts** — append-only inbound/outbound transcript logging (with Telegram-side timestamps) for durable history beyond Telegram's no-history Bot API.
 - ✍️ **Markdown that just works** — write natural Markdown (`*bold*`, `_italic_`, `` `code` ``, `[text](url)`); the plugin escapes to MarkdownV2 for you (an audit of historical replies showed a ~13% escape-failure rate when callers hand-rolled escapes — this kills that class of bug).
 - 📍 **Location ingest** — handles inbound location/pin messages.
+- 📌 **Pinned asks** — the `ask` tool pins an open question in its chat until you tap an option or quote-reply to it. A question also loses its pin when it expires: after 24 hours, when 100 newer questions are open, or when the plugin restarts. The plugin records each pin in `pinned-asks.json` and, at startup, unpins every question an earlier process left pinned.
 - 🫡 **Hold until idle** — a message that arrives mid-turn waits in the queue until the session is idle, so it normally starts its own turn instead of folding into the running one with a mid-turn note. See [Message queueing](#message-queueing).
 
 ## Bundled hooks (operator-specific)
