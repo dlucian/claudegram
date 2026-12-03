@@ -13,7 +13,8 @@
 //
 // An ask also expires on its own: a timer evicts asks older than 24 hours
 // without waiting for a later ask, and a tap on an ask that this process no
-// longer holds unpins that message and removes its dead buttons.
+// longer holds unpins that message and removes its dead buttons. The same
+// timer retries every unpin that this process tried and could not confirm.
 //
 // Every unpin names one message ID that came from a caller or from the ledger.
 // grammy's `unpinChatMessage` unpins the most recent pin when the ID is
@@ -198,6 +199,12 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
   // in flight runs after the pin settles. The map stores each link with its
   // rejection caught, so one failed step never skips the steps behind it.
   const chains = new Map<string, Promise<void>>()
+  // Unpins this process tried that ended 'kept', keyed like `chains`. The
+  // expiry timer retries them. Only this process's own attempts are retried,
+  // never other ledger entries, so a process that overlaps a newer one during
+  // a rotation can't unpin the newer process's open asks.
+  const retries = new Map<string, { chat_id: string; message_id: number }>()
+  let retrying = false
 
   function onChain<T>(chat_id: string, message_id: number, fn: () => Promise<T>): Promise<T> {
     const key = `${chat_id}:${message_id}`
@@ -283,7 +290,34 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
     }).catch((err): UnpinResult => {
       log(`ask unpin failed: ${err}`)
       return 'kept'
+    }).then(result => {
+      const key = `${chat_id}:${message_id}`
+      if (result === 'kept') retries.set(key, { chat_id, message_id })
+      else retries.delete(key)
+      return result
     })
+  }
+
+  /**
+   * Retries, one at a time, each unpin that this process tried and kept.
+   * A retry that is still running when the next one starts makes the next
+   * one return without calls.
+   */
+  async function retryUnpins(): Promise<{ done: number; kept: number }> {
+    if (retrying || retries.size === 0) return { done: 0, kept: 0 }
+    retrying = true
+    let done = 0
+    let kept = 0
+    try {
+      for (const r of [...retries.values()]) {
+        if ((await unpinAsk(r.chat_id, r.message_id)) === 'done') done++
+        else kept++
+      }
+    } finally {
+      retrying = false
+    }
+    log(`ask unpin retry: ${done} unpinned, ${kept} kept for the next retry`)
+    return { done, kept }
   }
 
   /**
@@ -335,9 +369,10 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
   }
 
   /**
-   * Runs `expireAsks` every `intervalMs`, so an ask expires after 24 hours
-   * even when no later ask registers. The timer is unref'd, so it never keeps
-   * the process alive. Returns a function that stops the timer.
+   * Runs `expireAsks` and `retryUnpins` every `intervalMs`, so an ask expires
+   * after 24 hours even when no later ask registers, and an unpin that failed
+   * gets another try. The timer is unref'd, so it never keeps the process
+   * alive. Returns a function that stops the timer.
    */
   function startExpiryTimer<V extends AskRef>(
     map: Map<string, V>,
@@ -346,8 +381,9 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
   ): () => void {
     const timer = setInterval(() => {
       try {
+        void retryUnpins()
         const evicted = expireAsks(map, cap)
-        if (evicted.length > 0) log(`ask expiry: evicted and unpinned ${evicted.length} ask(s)`)
+        if (evicted.length > 0) log(`ask expiry: evicted ${evicted.length} ask(s), unpins queued`)
       } catch (err) {
         log(`ask expiry failed: ${err}`)
       }
@@ -389,7 +425,7 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
     while (chains.size > 0) await Promise.all(chains.values())
   }
 
-  return { onAskSent, unpinAsk, snapshotForSweep, sweep, registerAsk, expireAsks, startExpiryTimer, onExpiredTap, settled }
+  return { onAskSent, unpinAsk, snapshotForSweep, sweep, registerAsk, expireAsks, retryUnpins, startExpiryTimer, onExpiredTap, settled }
 }
 
 export type PinnedAsks = ReturnType<typeof createPinnedAsks>

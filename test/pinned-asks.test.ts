@@ -351,7 +351,63 @@ describe('expiry timer', () => {
     }
     expect([...map.keys()]).toEqual(['fresh'])
     expect(calls.map(c => [c.op, c.message_id])).toEqual([['unpin', 1]])
-    expect(logs).toContain('ask expiry: evicted and unpinned 1 ask(s)')
+    expect(logs).toContain('ask expiry: evicted 1 ask(s), unpins queued')
+  })
+
+  test('retries an unpin that failed until Telegram confirms it, then stops', async () => {
+    const { path } = setup()
+    const { pa, calls, logs, unpinSteps } = make(path)
+    await pa.onAskSent('42', 7)
+    calls.length = 0
+    unpinSteps.push(() => Promise.reject(networkError()))
+    expect(await pa.unpinAsk('42', 7)).toBe('kept')
+    expect(ids(path)).toEqual([7])
+
+    unpinSteps.push(() => Promise.reject(tgError(429, 'Too Many Requests')))
+    expect(await pa.retryUnpins()).toEqual({ done: 0, kept: 1 })
+    expect(await pa.retryUnpins()).toEqual({ done: 1, kept: 0 })
+    expect(ids(path)).toEqual([])
+    expect(await pa.retryUnpins()).toEqual({ done: 0, kept: 0 })
+    expect(calls.map(c => [c.op, c.message_id])).toEqual([['unpin', 7], ['unpin', 7], ['unpin', 7]])
+    expect(logs).toContain('ask unpin retry: 1 unpinned, 0 kept for the next retry')
+  })
+
+  test('the timer retries a failed startup-sweep unpin, and never other ledger entries', async () => {
+    const { path } = setup()
+    writeFileSync(path, JSON.stringify([{ chat_id: '42', message_id: 1, createdAt: 1 }]))
+    const { pa, calls, unpinSteps } = make(path)
+    unpinSteps.push(() => Promise.reject(networkError()))
+    await pa.sweep(pa.snapshotForSweep())
+    // An entry a newer process recorded after this one's snapshot.
+    writeFileSync(path, JSON.stringify([
+      { chat_id: '42', message_id: 1, createdAt: 1 },
+      { chat_id: '42', message_id: 2, createdAt: 2 },
+    ]))
+    calls.length = 0
+    const stop = pa.startExpiryTimer(new Map<string, AskRef>(), 100, 5)
+    try {
+      for (let i = 0; i < 100 && calls.length === 0; i++) await new Promise(r => setTimeout(r, 5))
+      await pa.settled()
+    } finally {
+      stop()
+    }
+    expect(calls.map(c => [c.op, c.message_id])).toEqual([['unpin', 1]])
+    expect(ids(path)).toEqual([2])
+  })
+
+  test('a retry that is still running makes the next one return without calls', async () => {
+    const { path } = setup()
+    const { pa, calls, unpinSteps } = make(path)
+    unpinSteps.push(() => Promise.reject(networkError()))
+    await pa.unpinAsk('42', 7)
+    const gate = deferred()
+    unpinSteps.push(() => gate.promise)
+    calls.length = 0
+    const first = pa.retryUnpins()
+    expect(await pa.retryUnpins()).toEqual({ done: 0, kept: 0 })
+    gate.resolve(true)
+    expect(await first).toEqual({ done: 1, kept: 0 })
+    expect(calls.map(c => c.message_id)).toEqual([7])
   })
 
   test('the timer does not keep the process alive, and runs every 15 minutes by default', () => {
