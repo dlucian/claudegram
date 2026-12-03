@@ -61,10 +61,17 @@ export function isDefinitiveRejection(err: unknown): boolean {
   return errorCode(err) === 400
 }
 
+/**
+ * Descriptions that prove the message itself is not pinned or no longer
+ * exists. A broader match such as "not found" would also accept
+ * "chat not found", which says nothing about the pin.
+ */
+const NOT_PINNED_RE = /message to unpin not found|message not found|message_id_invalid|message is not pinned|not pinned/i
+
 /** True when Telegram rejected an unpin because the message is not pinned or no longer exists. */
 export function isNotPinnedError(err: unknown): boolean {
   if (!isDefinitiveRejection(err)) return false
-  return /not found|not pinned|message_id_invalid/i.test(describe(err))
+  return NOT_PINNED_RE.test(describe(err))
 }
 
 function isMessageId(v: unknown): v is number {
@@ -190,14 +197,17 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
     return run
   }
 
-  function addEntry(entry: LedgerEntry): void {
+  /** Returns true when the ledger holds the entry, whether this call wrote it or an earlier one did. */
+  function addEntry(entry: LedgerEntry): boolean {
     try {
       const entries = readLedger(path, log)
-      if (entries.some(e => e.chat_id === entry.chat_id && e.message_id === entry.message_id)) return
+      if (entries.some(e => e.chat_id === entry.chat_id && e.message_id === entry.message_id)) return true
       entries.push(entry)
       writeLedger(path, entries)
+      return true
     } catch (err) {
       log(`pinned-asks ledger write failed: ${err}`)
+      return false
     }
   }
 
@@ -212,15 +222,20 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
   }
 
   /**
-   * Records the ask in the ledger, then pins it. A pin or ledger failure is
-   * logged and never rejects, so it can't fail the `ask` tool call.
+   * Records the ask in the ledger, then pins it. When the ledger write fails,
+   * the ask stays unpinned, because a pin that no ledger records survives a
+   * restart. A pin or ledger failure is logged and never rejects, so it can't
+   * fail the `ask` tool call.
    */
   function onAskSent(chat_id: string, message_id: number): Promise<void> {
     if (!isMessageId(message_id)) {
       log(`ask pin skipped: message_id ${String(message_id)} is not an integer`)
       return Promise.resolve()
     }
-    addEntry({ chat_id, message_id, createdAt: now() })
+    if (!addEntry({ chat_id, message_id, createdAt: now() })) {
+      log(`ask pin skipped: the ledger cannot record message ${message_id}`)
+      return Promise.resolve()
+    }
     return onChain(chat_id, message_id, async () => {
       try {
         await api.pin(chat_id, message_id)

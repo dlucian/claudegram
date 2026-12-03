@@ -85,6 +85,10 @@ describe('error classification', () => {
   test('a not-pinned or not-found 400 counts as already unpinned', () => {
     expect(isNotPinnedError(tgError(400, 'Bad Request: message to unpin not found'))).toBe(true)
     expect(isNotPinnedError(tgError(400, 'Bad Request: message not found'))).toBe(true)
+    expect(isNotPinnedError(tgError(400, 'Bad Request: MESSAGE_ID_INVALID'))).toBe(true)
+    expect(isNotPinnedError(tgError(400, 'Bad Request: message is not pinned'))).toBe(true)
+    expect(isNotPinnedError(tgError(400, 'Bad Request: chat not found'))).toBe(false)
+    expect(isNotPinnedError(tgError(400, 'Bad Request: user not found'))).toBe(false)
     expect(isNotPinnedError(tgError(400, 'Bad Request: not enough rights to manage pinned messages'))).toBe(false)
     expect(isNotPinnedError(tgError(429, 'Too Many Requests: message not found'))).toBe(false)
   })
@@ -140,15 +144,25 @@ describe('onAskSent', () => {
     expect(ids(path)).toEqual([7])
   })
 
-  test('a ledger folder that cannot be written logs the failure and still pins', async () => {
+  test('a ledger folder that cannot be written logs the failure, skips the pin, and resolves', async () => {
     const { dir } = setup()
     const blocker = join(dir, 'not-a-dir')
     writeFileSync(blocker, 'x')
     const path = join(blocker, 'pinned-asks.json')
     const { pa, calls, logs } = make(path)
     await expect(pa.onAskSent('42', 7)).resolves.toBeUndefined()
-    expect(calls.map(c => [c.op, c.message_id])).toEqual([['pin', 7]])
+    expect(calls).toEqual([])
     expect(logs.some(l => l.startsWith('pinned-asks ledger write failed:'))).toBe(true)
+    expect(logs).toContain('ask pin skipped: the ledger cannot record message 7')
+  })
+
+  test('an entry already in the ledger counts as recorded, so the pin goes out', async () => {
+    const { path } = setup()
+    writeFileSync(path, JSON.stringify([{ chat_id: '42', message_id: 7, createdAt: 1 }]))
+    const { pa, calls } = make(path)
+    await pa.onAskSent('42', 7)
+    expect(calls.map(c => [c.op, c.message_id])).toEqual([['pin', 7]])
+    expect(readRaw(path)).toEqual([{ chat_id: '42', message_id: 7, createdAt: 1 }])
   })
 
   test('a non-integer message_id makes no pin call', async () => {
@@ -223,6 +237,15 @@ describe('unpinAsk', () => {
     unpinSteps.push(() => Promise.reject(tgError(400, 'Bad Request: message to unpin not found')))
     expect(await pa.unpinAsk('42', 7)).toBe('done')
     expect(readRaw(path)).toEqual([])
+  })
+
+  test('a "chat not found" error keeps the entry', async () => {
+    const { path } = setup()
+    const { pa, unpinSteps } = make(path)
+    await pa.onAskSent('42', 7)
+    unpinSteps.push(() => Promise.reject(tgError(400, 'Bad Request: chat not found')))
+    expect(await pa.unpinAsk('42', 7)).toBe('kept')
+    expect(ids(path)).toEqual([7])
   })
 
   test('a network error or a 429 keeps the entry', async () => {
