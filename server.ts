@@ -28,6 +28,7 @@ import { isPluginWrapper } from './stale-poller.ts'
 import {
   BOOT_GRACE_MS, POLL_MS, QUEUED_REACTION, createQueue, readSessionState, sweepDeadStateFiles,
 } from './notif-queue.ts'
+import { createPinnedAsks, findAskByMessage } from './pinned-asks.ts'
 
 const STATE_DIR = process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram')
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
@@ -646,9 +647,30 @@ const pendingPermissions = new Map<string, { tool_name: string; description: str
 // The non-blocking answer to AskUserQuestion's terminal-only modal: Claude asks
 // via this tool, ends its turn, and the user's tap arrives as ordinary inbound.
 const pendingAsks = new Map<string, { chat_id: string; message_id: number; question: string; options: string[]; format: string; createdAt: number }>()
-// Hard cap so a burst of unanswered asks can't grow the map without bound
-// (the opportunistic 24h GC only runs on the next ask call).
+// Hard cap so a burst of unanswered asks can't grow the map without bound.
+// The 24-hour expiry runs when an ask registers and on the expiry timer below.
 const MAX_PENDING_ASKS = 100
+
+// dlucian/ezri#481: pins each open ask until a tap, a quote-reply, or an
+// eviction closes it, and records each pin in `pinned-asks.json` so the next
+// process can unpin what this one leaves behind. Every unpin passes the exact
+// message ID: without one, grammy unpins the most recent pin in the chat,
+// which can be a message the user pinned.
+const pinnedAsks = createPinnedAsks({
+  path: join(STATE_DIR, 'pinned-asks.json'),
+  api: {
+    pin: (chat_id, message_id) => bot.api.pinChatMessage(chat_id, message_id, { disable_notification: true }),
+    unpin: (chat_id, message_id) => {
+      if (!Number.isInteger(message_id)) {
+        return Promise.reject(new Error(`refusing to unpin without an integer message_id (got ${String(message_id)})`))
+      }
+      return bot.api.unpinChatMessage(chat_id, message_id)
+    },
+    clearButtons: (chat_id, message_id) =>
+      bot.api.editMessageReplyMarkup(chat_id, message_id, { reply_markup: { inline_keyboard: [] } }),
+  },
+  log: line => process.stderr.write(`telegram channel: ${line}\n`),
+})
 
 // Strip control chars / collapse newlines before tool-supplied question and
 // option text lands in a synthetic inbound `content` or the transcript, so it
@@ -1133,18 +1155,6 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           }
         }
 
-        // Opportunistic GC of stale, never-answered prompts (>24h), then a
-        // hard-cap eviction of the oldest if we're still at the ceiling.
-        const cutoff = Date.now() - 24 * 60 * 60 * 1000
-        for (const [k, v] of pendingAsks) {
-          if (v.createdAt < cutoff) pendingAsks.delete(k)
-        }
-        while (pendingAsks.size >= MAX_PENDING_ASKS) {
-          const oldest = pendingAsks.keys().next().value as string | undefined
-          if (oldest === undefined) break
-          pendingAsks.delete(oldest)
-        }
-
         const askId = randomBytes(4).toString('hex') // 8 hex chars — fits callback_data
 
         // One button per row so arbitrary-length labels render cleanly.
@@ -1164,7 +1174,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // Register only after the send succeeds — a failed send (which throws
         // above) must not leave an orphaned pending ask. Bind the message_id so
         // the callback can verify the tap came from this exact prompt.
-        pendingAsks.set(askId, { chat_id, message_id: sent.message_id, question, options, format, createdAt: Date.now() })
+        // registerAsk also pins the ask without waiting for Telegram (a pin
+        // failure never fails this call), then evicts asks older than 24 hours
+        // and the oldest asks over MAX_PENDING_ASKS, and unpins each one. The
+        // eviction runs after the set, so concurrent sends can't exceed the cap.
+        pinnedAsks.registerAsk(
+          pendingAsks,
+          askId,
+          { chat_id, message_id: sent.message_id, question, options, format, createdAt: Date.now() },
+          MAX_PENDING_ASKS,
+        )
 
         logOutboundReplyTranscript(
           { chat_id, sent_message_ids: [sent.message_id], format },
@@ -1195,6 +1214,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     }
   }
 })
+
+// dlucian/ezri#481: take the pin snapshot before the `ask` tool can run, so it
+// holds only asks that earlier processes recorded. A restart drops
+// pendingAsks, so their buttons answer "This question has expired" and their
+// pins have to go. bot.api calls work before polling starts.
+const pinSnapshot = pinnedAsks.snapshotForSweep()
+void pinnedAsks.sweep(pinSnapshot)
+// Expire asks older than 24 hours every 15 minutes, so an ask loses its pin
+// even when no later ask registers. The timer is unref'd.
+pinnedAsks.startExpiryTimer(pendingAsks, MAX_PENDING_ASKS)
 
 await mcp.connect(new StdioServerTransport())
 
@@ -1394,6 +1423,10 @@ bot.on('callback_query:data', async ctx => {
     const entry = pendingAsks.get(askId)
     if (!entry) {
       await ctx.answerCallbackQuery({ text: 'This question has expired.' }).catch(() => {})
+      // A restart or an eviction dropped this ask. Unpin the tapped message by
+      // its exact ID and remove its dead buttons. onExpiredTap checks both IDs
+      // are integers and leaves a message that a pending ask still owns alone.
+      await pinnedAsks.onExpiredTap(pendingAsks, ctx.chat?.id, ctx.callbackQuery.message?.message_id)
       return
     }
     // Bind the tap to the exact chat + message the ask was sent to — don't
@@ -1410,6 +1443,7 @@ bot.on('callback_query:data', async ctx => {
       return
     }
     pendingAsks.delete(askId)
+    void pinnedAsks.unpinAsk(entry.chat_id, entry.message_id)
     const askChatId = entry.chat_id
     const askMsgId = entry.message_id
     const safeLabel = sanitizeAskText(label)
@@ -1962,6 +1996,12 @@ async function handleInbound(
   const from = ctx.from!
   const chat_id = String(ctx.chat!.id)
   const msgId = ctx.message?.message_id
+
+  // dlucian/ezri#481: a quote-reply to an open ask answers it, so unpin the
+  // ask. The pending entry stays, so its buttons still answer, and a later tap
+  // unpins again, which changes nothing.
+  const quotedAsk = findAskByMessage(pendingAsks, chat_id, ctx.message?.reply_to_message?.message_id)
+  if (quotedAsk) void pinnedAsks.unpinAsk(quotedAsk.chat_id, quotedAsk.message_id)
 
   // Permission-reply intercept: if this looks like "yes xxxxx" for a
   // pending permission request, emit the structured event instead of
