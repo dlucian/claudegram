@@ -647,8 +647,8 @@ const pendingPermissions = new Map<string, { tool_name: string; description: str
 // The non-blocking answer to AskUserQuestion's terminal-only modal: Claude asks
 // via this tool, ends its turn, and the user's tap arrives as ordinary inbound.
 const pendingAsks = new Map<string, { chat_id: string; message_id: number; question: string; options: string[]; format: string; createdAt: number }>()
-// Hard cap so a burst of unanswered asks can't grow the map without bound
-// (the 24h GC runs only when an ask call registers a new ask).
+// Hard cap so a burst of unanswered asks can't grow the map without bound.
+// The 24-hour expiry runs when an ask registers and on the expiry timer below.
 const MAX_PENDING_ASKS = 100
 
 // dlucian/ezri#481: pins each open ask until a tap, a quote-reply, or an
@@ -666,6 +666,8 @@ const pinnedAsks = createPinnedAsks({
       }
       return bot.api.unpinChatMessage(chat_id, message_id)
     },
+    clearButtons: (chat_id, message_id) =>
+      bot.api.editMessageReplyMarkup(chat_id, message_id, { reply_markup: { inline_keyboard: [] } }),
   },
   log: line => process.stderr.write(`telegram channel: ${line}\n`),
 })
@@ -1219,6 +1221,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 // pins have to go. bot.api calls work before polling starts.
 const pinSnapshot = pinnedAsks.snapshotForSweep()
 void pinnedAsks.sweep(pinSnapshot)
+// Expire asks older than 24 hours every 15 minutes, so an ask loses its pin
+// even when no later ask registers. The timer is unref'd.
+pinnedAsks.startExpiryTimer(pendingAsks, MAX_PENDING_ASKS)
 
 await mcp.connect(new StdioServerTransport())
 
@@ -1418,6 +1423,10 @@ bot.on('callback_query:data', async ctx => {
     const entry = pendingAsks.get(askId)
     if (!entry) {
       await ctx.answerCallbackQuery({ text: 'This question has expired.' }).catch(() => {})
+      // A restart or an eviction dropped this ask. Unpin the tapped message by
+      // its exact ID and remove its dead buttons. onExpiredTap checks both IDs
+      // are integers and leaves a message that a pending ask still owns alone.
+      await pinnedAsks.onExpiredTap(pendingAsks, ctx.chat?.id, ctx.callbackQuery.message?.message_id)
       return
     }
     // Bind the tap to the exact chat + message the ask was sent to — don't

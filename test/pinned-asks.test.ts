@@ -4,7 +4,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { GrammyError, HttpError } from 'grammy'
 import {
-  ASK_TTL_MS, createPinnedAsks, evictAsks, findAskByMessage, isDefinitiveRejection, isNotPinnedError,
+  ASK_EXPIRY_INTERVAL_MS, ASK_TTL_MS, createPinnedAsks, evictAsks, findAskByMessage, isDefinitiveRejection, isNotPinnedError,
   type AskRef, type LedgerEntry, type PinApi,
 } from '../pinned-asks.ts'
 
@@ -38,7 +38,7 @@ function networkError(): HttpError {
   return new HttpError('Network request failed!', new Error('ETIMEDOUT'))
 }
 
-type Call = { op: 'pin' | 'unpin'; chat_id: string; message_id: number; ledgerAtCall: number[] }
+type Call = { op: 'pin' | 'unpin' | 'clear'; chat_id: string; message_id: number; ledgerAtCall: number[] }
 type Step = () => Promise<unknown>
 
 /** A stub API that records each call and the ledger at call time, and plays queued outcomes. */
@@ -46,6 +46,7 @@ function stubApi(path: string) {
   const calls: Call[] = []
   const pinSteps: Step[] = []
   const unpinSteps: Step[] = []
+  const clearSteps: Step[] = []
   const api: PinApi = {
     pin(chat_id, message_id) {
       calls.push({ op: 'pin', chat_id, message_id, ledgerAtCall: ids(path) })
@@ -55,8 +56,12 @@ function stubApi(path: string) {
       calls.push({ op: 'unpin', chat_id, message_id, ledgerAtCall: ids(path) })
       return (unpinSteps.shift() ?? (() => Promise.resolve(true)))()
     },
+    clearButtons(chat_id, message_id) {
+      calls.push({ op: 'clear', chat_id, message_id, ledgerAtCall: ids(path) })
+      return (clearSteps.shift() ?? (() => Promise.resolve(true)))()
+    },
   }
-  return { api, calls, pinSteps, unpinSteps }
+  return { api, calls, pinSteps, unpinSteps, clearSteps }
 }
 
 function deferred() {
@@ -328,6 +333,105 @@ describe('eviction', () => {
   })
 })
 
+describe('expiry timer', () => {
+  test('evicts and unpins an expired ask with no later ask, and leaves a fresh one', async () => {
+    const { path } = setup()
+    const now = 10 * ASK_TTL_MS
+    const { pa, calls, logs } = make(path, () => now)
+    const map = new Map<string, AskRef>([
+      ['old', { chat_id: '42', message_id: 1, createdAt: now - ASK_TTL_MS - 1 }],
+      ['fresh', { chat_id: '42', message_id: 2, createdAt: now - 1000 }],
+    ])
+    const stop = pa.startExpiryTimer(map, 100, 5)
+    try {
+      for (let i = 0; i < 100 && calls.length === 0; i++) await new Promise(r => setTimeout(r, 5))
+      await pa.settled()
+    } finally {
+      stop()
+    }
+    expect([...map.keys()]).toEqual(['fresh'])
+    expect(calls.map(c => [c.op, c.message_id])).toEqual([['unpin', 1]])
+    expect(logs).toContain('ask expiry: evicted and unpinned 1 ask(s)')
+  })
+
+  test('the timer does not keep the process alive, and runs every 15 minutes by default', () => {
+    const { path } = setup()
+    const { pa } = make(path)
+    const realSetInterval = globalThis.setInterval
+    let handle: ReturnType<typeof setInterval> | undefined
+    let interval: number | undefined
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      interval = ms
+      handle = realSetInterval(fn, ms)
+      return handle
+    }) as typeof setInterval
+    let stop: () => void = () => {}
+    try {
+      stop = pa.startExpiryTimer(new Map<string, AskRef>(), 100)
+    } finally {
+      globalThis.setInterval = realSetInterval
+    }
+    try {
+      expect(interval).toBe(ASK_EXPIRY_INTERVAL_MS)
+      expect(ASK_EXPIRY_INTERVAL_MS).toBe(15 * 60 * 1000)
+      expect(handle!.hasRef()).toBe(false)
+    } finally {
+      stop()
+    }
+  })
+})
+
+describe('expired tap', () => {
+  test('unpins the exact tapped message, clears its ledger entry, and removes its buttons', async () => {
+    const { path } = setup()
+    const { pa, calls } = make(path)
+    await pa.onAskSent('42', 7)
+    await pa.onAskSent('42', 8)
+    calls.length = 0
+    expect(await pa.onExpiredTap(new Map<string, AskRef>(), 42, 7)).toBe('cleared')
+    expect(calls.map(c => [c.op, c.chat_id, c.message_id])).toEqual([['unpin', '42', 7], ['clear', '42', 7]])
+    expect(ids(path)).toEqual([8])
+  })
+
+  test('a chat or message ID that is missing or not an integer makes no API call', async () => {
+    const { path } = setup()
+    const { pa, calls, logs } = make(path)
+    const map = new Map<string, AskRef>()
+    for (const [chat, msg] of [[42, undefined], [undefined, 7], ['42', 7], [42, '7'], [42, 7.5], [Number.NaN, 7]] as const) {
+      expect(await pa.onExpiredTap(map, chat, msg)).toBe('skipped')
+    }
+    expect(calls).toEqual([])
+    expect(logs).toHaveLength(6)
+  })
+
+  test('a message that a pending ask still owns is left alone', async () => {
+    const { path } = setup()
+    const { pa, calls } = make(path)
+    const map = new Map<string, AskRef>([['live', { chat_id: '42', message_id: 7, createdAt: 1 }]])
+    expect(await pa.onExpiredTap(map, 42, 7)).toBe('live')
+    expect(calls).toEqual([])
+  })
+
+  test('an unpin that fails keeps the entry and still removes the buttons', async () => {
+    const { path } = setup()
+    const { pa, calls, unpinSteps } = make(path)
+    await pa.onAskSent('42', 7)
+    calls.length = 0
+    unpinSteps.push(() => Promise.reject(networkError()))
+    expect(await pa.onExpiredTap(new Map<string, AskRef>(), 42, 7)).toBe('cleared')
+    expect(calls.map(c => c.op)).toEqual(['unpin', 'clear'])
+    expect(ids(path)).toEqual([7])
+  })
+
+  test('a button removal that fails is logged and resolves', async () => {
+    const { path } = setup()
+    const { pa, logs, clearSteps } = make(path)
+    clearSteps.push(() => Promise.reject(tgError(400, 'Bad Request: message is not modified')))
+    expect(await pa.onExpiredTap(new Map<string, AskRef>(), 42, 7)).toBe('cleared')
+    expect(logs).toEqual(['expired ask buttons not removed: Bad Request: message is not modified'])
+  })
+})
+
 describe('startup sweep', () => {
   function seed(path: string, msgIds: number[]) {
     writeFileSync(path, JSON.stringify(msgIds.map(message_id => ({ chat_id: '42', message_id, createdAt: 1 }))))
@@ -397,5 +501,11 @@ describe('source guards', () => {
       const src = readFileSync(join(import.meta.dir, file), 'utf8')
       expect(src).not.toContain('unpinAllChatMessages')
     }
+  })
+
+  test('server.ts starts the expiry timer and handles an expired tap by the tapped IDs', () => {
+    const src = readFileSync(join(import.meta.dir, '../server.ts'), 'utf8')
+    expect(src).toContain('pinnedAsks.startExpiryTimer(pendingAsks, MAX_PENDING_ASKS)')
+    expect(src).toContain('pinnedAsks.onExpiredTap(pendingAsks, ctx.chat?.id, ctx.callbackQuery.message?.message_id)')
   })
 })

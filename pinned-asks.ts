@@ -11,6 +11,10 @@
 // or reports the message as not pinned. Anything less certain keeps the entry,
 // and the startup sweep of the next process settles it.
 //
+// An ask also expires on its own: a timer evicts asks older than 24 hours
+// without waiting for a later ask, and a tap on an ask that this process no
+// longer holds unpins that message and removes its dead buttons.
+//
 // Every unpin names one message ID that came from a caller or from the ledger.
 // grammy's `unpinChatMessage` unpins the most recent pin when the ID is
 // missing, which would remove a message the user pinned, so a call without a
@@ -20,15 +24,20 @@ import { randomUUID } from 'crypto'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { basename, dirname, join } from 'path'
 
-/** How long an unanswered ask stays open before the next registration evicts it. */
+/** How long an unanswered ask stays open before an eviction removes it. */
 export const ASK_TTL_MS = 24 * 60 * 60 * 1000
+
+/** How often the expiry timer evicts asks older than `ASK_TTL_MS`. */
+export const ASK_EXPIRY_INTERVAL_MS = 15 * 60 * 1000
 
 export type LedgerEntry = { chat_id: string; message_id: number; createdAt: number }
 
-/** The two Telegram calls the module makes. Both must pass `message_id` through unchanged. */
+/** The Telegram calls the module makes. Each must pass `message_id` through unchanged. */
 export type PinApi = {
   pin(chat_id: string, message_id: number): Promise<unknown>
   unpin(chat_id: string, message_id: number): Promise<unknown>
+  /** Replaces the message's inline keyboard with an empty one. */
+  clearButtons(chat_id: string, message_id: number): Promise<unknown>
 }
 
 export type Log = (line: string) => void
@@ -37,6 +46,9 @@ export type Log = (line: string) => void
 export type AskRef = { chat_id: string; message_id: number; createdAt: number }
 
 export type UnpinResult = 'done' | 'kept' | 'skipped'
+
+/** What `onExpiredTap` did: `live` means the message still belongs to a pending ask, so it was left alone. */
+export type ExpiredTapResult = 'cleared' | 'live' | 'skipped'
 
 function describe(err: unknown): string {
   if (err && typeof err === 'object' && typeof (err as { description?: unknown }).description === 'string') {
@@ -301,6 +313,16 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
   }
 
   /**
+   * Evicts asks older than `ASK_TTL_MS` and the oldest asks over `cap`,
+   * unpins each one it evicts, and returns them.
+   */
+  function expireAsks<V extends AskRef>(map: Map<string, V>, cap: number): V[] {
+    const evicted = evictAsks(map, now() - ASK_TTL_MS, cap)
+    for (const e of evicted) void unpinAsk(e.chat_id, e.message_id)
+    return evicted
+  }
+
+  /**
    * Registers a sent ask, pins it, and then evicts expired asks and the oldest
    * asks over `cap`, unpinning each one it evicts. The eviction runs after the
    * registration, so concurrent sends can't push the map past the cap.
@@ -309,9 +331,57 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
   function registerAsk<V extends AskRef>(map: Map<string, V>, askId: string, entry: V, cap: number): V[] {
     map.set(askId, entry)
     void onAskSent(entry.chat_id, entry.message_id)
-    const evicted = evictAsks(map, now() - ASK_TTL_MS, cap)
-    for (const e of evicted) void unpinAsk(e.chat_id, e.message_id)
-    return evicted
+    return expireAsks(map, cap)
+  }
+
+  /**
+   * Runs `expireAsks` every `intervalMs`, so an ask expires after 24 hours
+   * even when no later ask registers. The timer is unref'd, so it never keeps
+   * the process alive. Returns a function that stops the timer.
+   */
+  function startExpiryTimer<V extends AskRef>(
+    map: Map<string, V>,
+    cap: number,
+    intervalMs: number = ASK_EXPIRY_INTERVAL_MS,
+  ): () => void {
+    const timer = setInterval(() => {
+      try {
+        const evicted = expireAsks(map, cap)
+        if (evicted.length > 0) log(`ask expiry: evicted and unpinned ${evicted.length} ask(s)`)
+      } catch (err) {
+        log(`ask expiry failed: ${err}`)
+      }
+    }, intervalMs)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }
+
+  /**
+   * Handles a tap on an ask button that `map` no longer holds, for example
+   * after a restart or an eviction: unpins the tapped message by its exact ID,
+   * clears its ledger entry, and removes its dead buttons. Both IDs come from
+   * the callback query and must be integers, or the call makes no API call.
+   * A message that still belongs to a pending ask is left alone. Failures are
+   * logged and never reject.
+   */
+  async function onExpiredTap<V extends AskRef>(
+    map: Map<string, V>,
+    chat_id: unknown,
+    message_id: unknown,
+  ): Promise<ExpiredTapResult> {
+    if (!isMessageId(chat_id) || !isMessageId(message_id)) {
+      log(`expired ask tap skipped: chat ${String(chat_id)} or message ${String(message_id)} is not an integer`)
+      return 'skipped'
+    }
+    const chat = String(chat_id)
+    if (findAskByMessage(map, chat, message_id)) return 'live'
+    await unpinAsk(chat, message_id)
+    try {
+      await api.clearButtons(chat, message_id)
+    } catch (err) {
+      log(`expired ask buttons not removed: ${describe(err)}`)
+    }
+    return 'cleared'
   }
 
   /** Resolves once every queued pin and unpin has settled. */
@@ -319,7 +389,7 @@ export function createPinnedAsks(opts: PinnedAsksOptions) {
     while (chains.size > 0) await Promise.all(chains.values())
   }
 
-  return { onAskSent, unpinAsk, snapshotForSweep, sweep, registerAsk, settled }
+  return { onAskSent, unpinAsk, snapshotForSweep, sweep, registerAsk, expireAsks, startExpiryTimer, onExpiredTap, settled }
 }
 
 export type PinnedAsks = ReturnType<typeof createPinnedAsks>
